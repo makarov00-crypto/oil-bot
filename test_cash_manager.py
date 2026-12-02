@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,7 +12,19 @@ import bot_oil_main as mod
 
 
 class CashManagerTests(unittest.TestCase):
+    def test_seventy_percent_target_preserves_dynamic_reserve_and_margin(self) -> None:
+        self.config.cash_manager_max_portfolio_pct = .70
+        snapshot = mod.AccountSnapshot(total_portfolio=500000, free_rub=250000, blocked_guarantee_rub=0)
+        self.assertEqual(mod.cash_manager_target_value_rub(snapshot,self.config,250000,60000,400000),350000)
+        self.assertEqual(mod.cash_manager_target_value_rub(snapshot,self.config,250000,200000,400000),300000)
+        self.assertEqual(mod.cash_manager_target_value_rub(snapshot,self.config,250000,60000,80000),270000)
+
     def setUp(self) -> None:
+        state_dir = TemporaryDirectory()
+        self.addCleanup(state_dir.cleanup)
+        state_patch = patch.object(mod, "CASH_MANAGER_STATE_PATH", Path(state_dir.name) / "cash.json")
+        state_patch.start()
+        self.addCleanup(state_patch.stop)
         self.config = SimpleNamespace(
             cash_manager_enabled=True,
             cash_manager_reserve_pct=0.20,
@@ -73,6 +87,27 @@ class CashManagerTests(unittest.TestCase):
             mod.maybe_park_free_cash_in_fund(None, self.config, [], self.fund, [])
         self.assertEqual(state.last_target_fund_rub, 30_000.0)
         submit.assert_not_called()
+
+    def test_unknown_portfolio_risk_prevents_buying_more_fund(self) -> None:
+        self.config.portfolio_risk_enabled = True
+        state = mod.CashManagerState(flat_since=(datetime.now(timezone.utc)-timedelta(minutes=31)).isoformat())
+        snapshot = mod.AccountSnapshot(total_portfolio=100000,free_rub=100000,blocked_guarantee_rub=0)
+        with (
+            patch.object(mod,'load_cash_manager_state',return_value=state),
+            patch.object(mod,'cash_fund_limit_order_available',return_value=True),
+            patch.object(mod,'get_live_portfolio_positions',return_value={}),
+            patch.object(mod,'cash_manager_has_pending_futures',return_value=False),
+            patch.object(mod,'get_account_snapshot',return_value=snapshot),
+            patch.object(mod,'get_cash_manager_available_rub',return_value=100000),
+            patch.object(mod,'cash_manager_strict_margin_headroom_rub',return_value=100000),
+            patch.object(mod,'get_cash_fund_holding',return_value={'qty':0,'price_rub':2,'value_rub':0}),
+            patch.object(mod,'get_portfolio_risk_snapshot',side_effect=ValueError('unknown future')),
+            patch.object(mod,'save_cash_manager_state'),
+            patch.object(mod,'submit_cash_fund_order') as submit,
+        ):
+            mod.maybe_park_free_cash_in_fund(None,self.config,[],self.fund,[])
+        submit.assert_not_called()
+        self.assertIn('сверка',state.last_error)
 
     def test_entry_releases_only_margin_deficit_from_fund(self) -> None:
         instrument = mod.InstrumentConfig(

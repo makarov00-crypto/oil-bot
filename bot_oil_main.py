@@ -22,6 +22,7 @@ import ta
 from dotenv import load_dotenv
 from active_contracts import get_instrument_history_symbol, replace_with_active_symbols
 from custom_instruments import merge_with_custom_symbols
+from portfolio_risk import Exposure, allowed_quantity as portfolio_allowed_quantity
 from instrument_groups import (
     DEFAULT_SYMBOLS,
     EQUITY_FUTURES,
@@ -249,6 +250,8 @@ class BotConfig:
     ao_canary_weekly_loss_pct: float
     ao_allow_delayed_entries: bool
     broker_protective_stops_enabled: bool
+    portfolio_risk_enabled: bool = False
+    max_group_risk_pct: float = 0.01
 
 
 @dataclass
@@ -3949,6 +3952,8 @@ def load_config() -> BotConfig:
         ao_canary_weekly_loss_pct=max(0.0, parse_float_env("OIL_AO_CANARY_WEEKLY_LOSS_PCT", 1.0)),
         ao_allow_delayed_entries=parse_bool_env("OIL_AO_ALLOW_DELAYED_ENTRIES", True),
         broker_protective_stops_enabled=parse_bool_env("OIL_BROKER_PROTECTIVE_STOPS_ENABLED", True),
+        portfolio_risk_enabled=parse_bool_env("OIL_PORTFOLIO_RISK_ENABLED", True),
+        max_group_risk_pct=parse_float_env("OIL_MAX_GROUP_RISK_PCT", 0.01),
     )
 
 
@@ -4943,6 +4948,14 @@ def maybe_park_free_cash_in_fund(
     quantity = cash_manager_quantity_for_value(purchase_value, price, fund.lot)
     if quantity <= 0:
         return
+    if getattr(config, "portfolio_risk_enabled", False):
+        try:
+            get_portfolio_risk_snapshot(client, config, watchlist)
+        except Exception:
+            logging.exception("cash_manager_portfolio_snapshot_failed")
+            state.last_error = "Покупка фонда отложена: требуется сверка позиций и заявок."
+            save_cash_manager_state(state)
+            return
     submit_cash_fund_order(
         client,
         config,
@@ -8526,11 +8539,102 @@ def get_candidate_capital_efficiency_score(candidate: dict[str, Any]) -> float:
     return (priority_score * (0.7 + edge_score)) / math.sqrt(requested_margin_rub)
 
 
+def portfolio_risk_group(symbol: str) -> str:
+    # Keep the existing conservative families, but never net opposing sides.
+    return get_candidate_correlation_bucket({"symbol": symbol, "signal": "LONG"}).split(":")[0]
+
+
+def get_portfolio_risk_snapshot(
+    client: Client, config: BotConfig, watchlist: Sequence[InstrumentConfig],
+) -> tuple[list[Exposure], float]:
+    """Broker positions plus unresolved local orders; unknown exposure fails closed."""
+    instruments = {x.figi: x for x in watchlist}
+    states = {x.symbol: load_state(x.symbol) for x in watchlist}
+    portfolio = client.operations.get_portfolio(account_id=config.account_id)
+    quantities: dict[str, int] = {}
+    for position in portfolio.positions:
+        if str(getattr(position, "instrument_type", "")).lower() != "futures":
+            continue
+        qty = abs(int(round(quotation_to_float(position.quantity))))
+        if not qty:
+            continue
+        instrument = instruments.get(position.figi)
+        if instrument is None:
+            raise ValueError("Обнаружен открытый фьючерс вне списка бота; требуется сверка.")
+        quantities[instrument.symbol] = qty
+    cash_state = load_cash_manager_state()
+    for order in client.orders.get_orders(account_id=config.account_id).orders:
+        if order.order_id == cash_state.pending_order_id:
+            continue
+        instrument = instruments.get(order.figi)
+        if instrument is None:
+            raise ValueError("Есть несопоставленная брокерская заявка; требуется сверка.")
+        state = states[instrument.symbol]
+        if state.pending_order_id != order.order_id:
+            raise ValueError(f"Заявка {instrument.symbol} не сопоставлена с состоянием бота.")
+        if state.pending_order_action == "OPEN":
+            # Broker qty already includes fills; reserve only the unfilled
+            # remainder on top. This also covers an external added position.
+            requested = int(order.lots_requested)
+            remaining = max(0, requested - int(order.lots_executed))
+            quantities[instrument.symbol] = max(
+                quantities.get(instrument.symbol, 0) + remaining, requested,
+            )
+        elif state.pending_order_action == "CLOSE":
+            # A still-active close can reverse a position already closed by
+            # another fill/stop. Reserve it until reconciliation completes.
+            remaining = max(0, int(order.lots_requested) - int(order.lots_executed))
+            quantities[instrument.symbol] = max(quantities.get(instrument.symbol, 0), remaining)
+        else:
+            raise ValueError(f"Неизвестно действие заявки {instrument.symbol}.")
+    exposures = []
+    for symbol, state in states.items():
+        pending_qty = int(state.pending_order_qty or 0) if state.pending_order_action in {"OPEN", "CLOSE"} else 0
+        quantity = max(quantities.get(symbol, 0), int(state.position_qty or 0), pending_qty)
+        if quantity <= 0:
+            continue
+        # entry_risk_rub belongs to the ORIGINAL allocation, not today's qty.
+        # Dividing by a larger broker/local qty would hide an added exposure.
+        risk_basis_qty = int(state.last_entry_allocator_quantity or 0)
+        risk_per_lot = float(state.entry_risk_rub or 0) / risk_basis_qty if risk_basis_qty > 0 else 0.0
+        if risk_per_lot <= 0:
+            risk_per_lot = float(state.last_allocator_risk_per_contract_rub or 0)
+        if risk_per_lot <= 0:
+            # Legacy total risk without its original qty: reserve it per lot.
+            risk_per_lot = float(state.entry_risk_rub or 0)
+        if not math.isfinite(risk_per_lot) or risk_per_lot <= 0:
+            raise ValueError(f"Неизвестен риск позиции или заявки {symbol}; требуется сверка.")
+        exposures.append(Exposure(symbol, portfolio_risk_group(symbol), quantity, quantity * risk_per_lot))
+    equity = float(get_account_snapshot(client, config).total_portfolio)
+    if not math.isfinite(equity) or equity <= 0:
+        raise ValueError("Недоступна стоимость портфеля для расчёта риска.")
+    return exposures, equity
+
+
+def portfolio_entry_capacity(
+    client: Client, config: BotConfig, instrument: InstrumentConfig,
+    requested: int, risk_per_lot: float, watchlist: Sequence[InstrumentConfig] | None,
+) -> tuple[int, str]:
+    if not getattr(config, "portfolio_risk_enabled", False):
+        return requested, ""
+    try:
+        exposures, equity = get_portfolio_risk_snapshot(client, config, watchlist or resolve_instruments(client, config))
+        return portfolio_allowed_quantity(
+            instrument.symbol, portfolio_risk_group(instrument.symbol), requested,
+            risk_per_lot, exposures, equity * config.max_group_risk_pct,
+        )
+    except Exception:
+        logging.exception("portfolio_risk_snapshot_failed symbol=%s", instrument.symbol)
+        return 0, "Портфельный риск: сверка позиций и заявок недоступна; новый вход отложен."
+
+
 def rank_cycle_entry_candidates(
     candidates: list[dict[str, Any]],
     *,
     max_entries: int = 2,
     min_priority_score: float = 0.45,
+    portfolio_exposures: Sequence[Exposure] | None = None,
+    group_risk_limit_rub: float = 0.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     cycle_budget_rub = max(
         [float(item.get("allocatable_margin_rub") or 0.0) for item in candidates] or [0.0]
@@ -8569,6 +8673,27 @@ def rank_cycle_entry_candidates(
         ]
 
     for item in ranked:
+        if portfolio_exposures is not None:
+            reserved = list(portfolio_exposures) + [
+                Exposure(str(x["symbol"]), portfolio_risk_group(str(x["symbol"])),
+                         int(x["allocator_quantity"]),
+                         int(x["allocator_quantity"]) * float(x.get("risk_per_contract_rub") or 0))
+                for x in selected
+            ]
+            original = max(1, int(item.get("allocator_quantity") or 0))
+            cap, note = portfolio_allowed_quantity(
+                str(item.get("symbol") or ""), portfolio_risk_group(str(item.get("symbol") or "")),
+                original, float(item.get("risk_per_contract_rub") or 0), reserved, group_risk_limit_rub,
+            )
+            if cap <= 0:
+                item.update(portfolio_risk_blocked=True, allocator_quantity=0,
+                            defer_kind="portfolio_risk", defer_reason=note)
+                deferred.append(item)
+                continue
+            if cap < original:
+                item["allocator_quantity"] = cap
+                item["requested_margin_rub"] = float(item.get("requested_margin_rub") or 0) * cap / original
+                item["portfolio_risk_note"] = note
         score = float(item.get("priority_score") or 0.0)
         edge_score = float(item.get("entry_edge_score") or 0.0)
         if int(item.get("allocator_quantity") or 0) <= 0:
@@ -8623,6 +8748,8 @@ def rank_cycle_entry_candidates(
             item["correlation_note"] = (
                 f"похожая идея в группе {correlation_bucket}: размер снижен "
                 f"с {original_quantity} до {quantity_cap} лот(а)"
+            ) if quantity_cap < original_quantity else (
+                "Похожая идея: один минимальный контракт; уменьшение размера невозможно."
             )
 
         instrument_class = str(item.get("instrument_class") or "базовый")
@@ -8823,6 +8950,8 @@ def select_capital_rotation_plan(
 
     best_candidate: dict[str, Any] | None = None
     for candidate in sorted(candidates, key=lambda item: float(item.get("priority_score") or 0.0), reverse=True):
+        if candidate.get("portfolio_risk_blocked"):
+            continue
         if is_ao_chaikin_strategy(candidate.get("strategy_name")):
             # The migration keeps existing positions under their original
             # exit rules. Do not close one merely to fund an AO entry.
@@ -10885,6 +11014,21 @@ def open_position(
         stop_distance_price=float(stop_plan.get("distance") or 0.0),
     )
     quantity = int(allocator_sizing.get("quantity") or 0)
+    group_cap, group_note = portfolio_entry_capacity(
+        client, config, instrument, max(1, quantity),
+        float(allocator_sizing.get("money_risk_per_contract_rub") or 0), watchlist,
+    )
+    if group_cap <= 0:
+        state.last_error = group_note
+        state.last_allocator_quantity = 0
+        state.last_allocator_summary = group_note
+        state.last_signal_summary = [group_note, *state.last_signal_summary[:2]]
+        save_state(instrument.symbol, state)
+        logging.info("symbol=%s status=entry_blocked_portfolio_risk reason=%s", instrument.symbol, group_note)
+        return
+    quantity = min(quantity, group_cap)
+    allocator_sizing["quantity"] = quantity
+    allocator_sizing["portfolio_risk_note"] = group_note
     if is_ao_chaikin_strategy(strategy_name) and bool(getattr(config, "ao_canary_enabled", False)):
         quantity = min(quantity, max(1, int(getattr(config, "ao_canary_max_lots", 1) or 1)))
         allocator_sizing["quantity"] = quantity
@@ -10942,9 +11086,9 @@ def open_position(
     )
     try:
         state.last_allocator_quantity = quantity
-        state.last_allocator_summary = build_allocator_summary_text(allocator_sizing)
+        state.last_allocator_summary = (build_allocator_summary_text(allocator_sizing) + " " + group_note).strip()
         state.last_entry_allocator_quantity = quantity
-        state.last_entry_allocator_summary = build_allocator_summary_text(allocator_sizing)
+        state.last_entry_allocator_summary = state.last_allocator_summary
         state.last_entry_allocator_time = datetime.now(UTC).isoformat()
         state.last_entry_size_policy = str(allocator_sizing.get("entry_size_policy") or "")
         state.last_entry_size_policy_reason = str(allocator_sizing.get("live_lot_cap_reason") or "")
@@ -11029,6 +11173,17 @@ def open_position(
         )
         return
 
+    final_cap, final_note = portfolio_entry_capacity(
+        client, config, instrument, quantity,
+        float(allocator_sizing.get("money_risk_per_contract_rub") or 0), watchlist,
+    )
+    if final_cap < quantity:
+        clear_entry_protection(state)
+        state.last_error = final_note
+        state.last_allocator_quantity = 0
+        state.last_allocator_summary = final_note
+        save_state(instrument.symbol, state)
+        return
     try:
         order_id = place_market_order(client, config, instrument, quantity, direction)
     except RequestError as error:
@@ -12104,9 +12259,21 @@ def run_bot() -> int:
                             if candidate:
                                 cycle_candidates.append(candidate)
                         ranked_candidates = cycle_candidates
+                        portfolio_exposures = None
+                        group_risk_limit_rub = 0.0
+                        if ranked_candidates and config.portfolio_risk_enabled:
+                            try:
+                                portfolio_exposures, risk_equity = get_portfolio_risk_snapshot(client, config, watchlist)
+                                group_risk_limit_rub = risk_equity * config.max_group_risk_pct
+                            except Exception:
+                                logging.exception("portfolio_risk_cycle_snapshot_failed")
+                                # A zero limit rejects entries without interrupting exit management.
+                                portfolio_exposures = []
                         selected_candidates, deferred_candidates = rank_cycle_entry_candidates(
                             ranked_candidates,
                             max_entries=2,
+                            portfolio_exposures=portfolio_exposures,
+                            group_risk_limit_rub=group_risk_limit_rub,
                         )
                         for item in deferred_candidates:
                             append_signal_observation_decision(
