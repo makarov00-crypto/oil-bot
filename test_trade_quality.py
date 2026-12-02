@@ -1,5 +1,6 @@
 import unittest
 from datetime import datetime, timezone
+from active_contracts import get_active_contract_symbol
 
 from trade_quality import (
     AO_ENTRY_PATH_DELAYED,
@@ -309,7 +310,7 @@ class TradeQualityTests(unittest.TestCase):
         summary = summarize_trade_quality(trades)
 
         self.assertEqual(len(summary), 1)
-        self.assertEqual(summary[0]["symbol"], "BRZ6")
+        self.assertEqual(summary[0]["symbol"], get_active_contract_symbol("BRK6"))
         self.assertEqual(summary[0]["trades"], 2)
         self.assertEqual(summary[0]["net_pnl_rub"], 300.0)
 
