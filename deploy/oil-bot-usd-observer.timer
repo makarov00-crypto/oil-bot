@@ -1,0 +1,10 @@
+[Unit]
+Description=Observe USD contract execution costs every five minutes
+
+[Timer]
+OnCalendar=*-*-* 07..23:00/5:00 Europe/Moscow
+AccuracySec=5
+Unit=oil-bot-usd-observer.service
+
+[Install]
+WantedBy=timers.target
