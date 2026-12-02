@@ -1,0 +1,18 @@
+[Unit]
+Description=Read-only USD futures execution comparison
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=oilbot
+Group=oilbot
+WorkingDirectory=/opt/oil-bot
+ExecStart=/opt/oil-bot/.venv/bin/python /opt/oil-bot/scripts/observe_usd_execution.py
+TimeoutStartSec=55
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/oil-bot/logs
+UMask=0077
