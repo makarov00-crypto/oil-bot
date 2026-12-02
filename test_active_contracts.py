@@ -130,6 +130,19 @@ class ActiveContractsTest(unittest.TestCase):
         self.assertEqual(get_primary_strategies("BRZ6"), get_primary_strategies("BRK6"))
         self.assertTrue(uses_unified_reversal_1h("BRZ6"))
 
+    def test_brent_january_rollover_preserves_history_and_deduplicates_watchlist(self) -> None:
+        for symbol in ("BRK6", "BMM6", "BMN6", "BMQ6", "BRU6", "BRV6", "BRX6"):
+            upsert_active_contract(symbol, "BRZ6")
+        upsert_active_contract("BRK6", "BRF7")
+
+        aliases = ("BRK6", "BMM6", "BMN6", "BMQ6", "BRU6", "BRV6", "BRX6", "BRZ6", "BRF7")
+        for symbol in aliases:
+            self.assertEqual(get_instrument_history_symbol(symbol), "BRF7")
+            self.assertEqual(get_active_contract_template(symbol), "BRK6")
+            self.assertEqual(get_primary_strategies(symbol), get_primary_strategies("BRK6"))
+            self.assertTrue(uses_unified_reversal_1h(symbol))
+        self.assertEqual(replace_with_active_symbols(list(aliases)), ["BRF7"])
+
     def test_retired_alias_keeps_the_canonical_template_after_rollover(self) -> None:
         upsert_active_contract("SRM6", "SRU6")
         upsert_active_contract("SRM6", "SRZ6")

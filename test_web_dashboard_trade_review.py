@@ -40,6 +40,8 @@ class DashboardTradeReviewTests(unittest.TestCase):
         self.assertIn("NGZ6: 'NG-12.26 Природный газ'", html)
         self.assertEqual(dashboard.INSTRUMENT_DISPLAY_NAMES["BRX6"], "BR-11.26 Нефть Brent")
         self.assertIn("BRX6: 'BR-11.26 Нефть Brent'", html)
+        self.assertEqual(dashboard.INSTRUMENT_DISPLAY_NAMES["BRF7"], "BR-1.27 Нефть Brent")
+        self.assertIn("BRF7: 'BR-1.27 Нефть Brent'", html)
 
     @unittest.skipIf(dashboard is None, f"web_dashboard dependencies are unavailable: {IMPORT_ERROR}")
     def test_dashboard_does_not_duplicate_varmargin_breakdown(self) -> None:
